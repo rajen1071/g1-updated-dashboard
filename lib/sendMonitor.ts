@@ -1,14 +1,18 @@
 import { INSTANCES } from "./instances";
 
-// Send Monitor: each product's JTBD nurture campaign sends its weekly emails. This checks, from Mautic's campaign event log,
-// whether the emails scheduled for the product's send day went out on that day, went out later, are still waiting, or did not go out.
-// A send day is a Pacific calendar day, like "today" everywhere else on the dashboard.
+// Send Monitor: each product's JTBD nurture campaign sends its weekly emails. Per product and week (Monday-Sunday) it shows
+// how many of those emails Mautic actually sent (email_stats), and uses Mautic's campaign event log to find emails that went
+// out late, are still waiting, or are stuck. A send day is a Pacific calendar day, like "today" everywhere else on the dashboard.
+// The event log alone is not trusted for "sent": it marks emails done that were never sent (unsubscribed or bounced contacts),
+// and it can keep emails that did go out listed as waiting when Mautic's campaign job fails part way.
 export const SEND_MONITOR = {
   timezone: "Asia/Kolkata",            // times shown to the team ("Last checked", the alert time)
   sendTimezone: "America/Los_Angeles", // the calendar the send days follow
   alertAfter: "12:00",    // IST: a send is marked "Not sent" when nothing has gone out by the first 12:00 IST after its day starts
   dropAlertPercent: 10,   // highlight only when the count is MORE than 10% lower than the previous send
   latePercent: 10,        // a send day counts as "Sent late" when more than 10% of its emails went out on a later day
+  stuckAfterHours: 6,     // an email still listed as waiting this many hours after it was due counts as stuck
+  stuckMin: 10,           // a week is marked "Stuck" from this many stuck emails (fewer are only mentioned)
   historyWeeks: 8,
   autoRefreshMinutes: 30,
 };
@@ -17,24 +21,44 @@ export const SEND_MONITOR = {
 // The send day is the weekday the campaign's weekly step is restricted to in Mautic.
 // rolling: the later steps of the campaign are set to "7 days after the previous email" with no weekday rule, so an email
 // that goes out late moves that contact's next emails to the later weekday too. Fixed campaigns keep the weekday rule on every step.
+// When a campaign is replaced, the old one stays in the list (after the new one) so the weeks before the switch keep their numbers.
 export type Scheduled = { id: string; name: string; instance: string; weekday: number; campaigns: number[]; rolling: boolean; note?: string };
 export const SCHEDULE: Scheduled[] = [
   { id: "payroll", name: "Payroll", instance: "payroll", weekday: 1, campaigns: [7], rolling: true },
   { id: "accounting", name: "Accounting", instance: "accounting", weekday: 2, campaigns: [4], rolling: false },
   { id: "scheduling", name: "Scheduling", instance: "altametrics", weekday: 2, campaigns: [332], rolling: true },
-  { id: "timeclock", name: "Timeclock", instance: "altametrics", weekday: 2, campaigns: [337], rolling: true },
+  // Timeclock: the nurture campaign is 530 "22105 | Buying Intent Campaign | Email Distribution | Timeclock" (replaced 337 on 2026-11-24).
+  // It sends with the Postal "Send Distribution Email" steps (see isSendStep).
+  { id: "timeclock", name: "Timeclock", instance: "altametrics", weekday: 2, campaigns: [530, 337], rolling: true },
   // Operations (formerly Inventory): the eBooks are filed under 25206 | Operations; the nurture campaign is 529 "22106-001 Operations" (replaced 335).
-  { id: "inventory", name: "Operations", instance: "altametrics", weekday: 2, campaigns: [529], rolling: true },
+  { id: "inventory", name: "Operations", instance: "altametrics", weekday: 2, campaigns: [529, 335], rolling: true },
   { id: "pos", name: "POS", instance: "plumpos", weekday: 3, campaigns: [9, 10], rolling: false },
   { id: "music", name: "Music", instance: "plumpos", weekday: 3, campaigns: [8], rolling: false },
 ];
 export const DAYNAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-// What happened to the campaign emails scheduled for one product on one send day (from the campaign event log).
-// onTime: sent on the send day. late: sent on a later day (lateFirst/lateLast: first and last of those times, UTC text).
-// pending: still waiting in Mautic's queue. Each scheduled email is counted once, under the day it was scheduled for.
-export type Cell = { onTime: number; late: number; pending: number; lateFirst?: string; lateLast?: string };
-export type Sends = Record<string, Record<string, Cell>>; // sends[productId][date]
+// Campaign steps that send an email: Mautic's own "Send email" and the Postal plugin's "Send Distribution Email".
+// Timeclock's campaign 530 sends only through the Postal steps (its "Send email" steps are never used), so counting
+// only "email.send" showed Timeclock as waiting while its emails went out.
+export const SEND_STEP_TYPES = ["email.send", "postal.send_email_distribution"];
+export const isSendStep = (v: { type?: string }) => SEND_STEP_TYPES.includes(v.type || "");
+
+// One product's week (Monday-Sunday), stored under the week's send day.
+// "Weekly emails" are the campaign's email steps except the first one ("1 hour after the contact joins"), which goes out
+// whenever someone joins; it is counted separately as welcome emails.
+export type Cell = {
+  sent: number;         // weekly emails Mautic actually sent this week, on any day (email_stats)
+  onDay: number;        // of those, sent on the send day
+  welcome: number;      // welcome emails (first step) sent this week, shown apart and not part of "sent"
+  logOnTime: number;    // event log: weekly emails due on the send day that Mautic marked done that day
+  late: number;         // event log: weekly emails due on the send day that Mautic marked done on a later day
+  lateFirst?: string; lateLast?: string; // first and last of those later times (UTC text)
+  pending: number;      // event log: weekly emails due on the send day that are still listed as waiting
+  overdue: number;      // event log: weekly emails due this week, more than stuckAfterHours ago, still listed as waiting
+  overdueSent?: number; // of those, how many went out anyway (Mautic did not record it); missing when there were too many to check
+  prevSpan?: number;    // week in progress only: weekly emails sent the week before over the same days, for a fair comparison
+};
+export type Sends = Record<string, Record<string, Cell>>; // sends[productId][send day]
 
 /* Dates: send days are Pacific calendar days ("2026-10-26") */
 export const fmtDate = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: SEND_MONITOR.sendTimezone }).format(d);
@@ -79,30 +103,49 @@ export const pacificDay = (s: string) => fmtDate(utc(s));
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
 /* Status rules */
-export type Kind = "upcoming" | "due" | "sent" | "late" | "low" | "pending" | "missing" | "unknown";
-export type Status = { k: Kind; label: string; why?: string; sent: number; prev: { date: string; count: number } | null; change: number | null; cell?: Cell };
-export const total = (c?: Cell) => (c ? c.onTime + c.late : 0); // emails that went out (on time or late), counted once
+export type Kind = "upcoming" | "due" | "sent" | "late" | "low" | "pending" | "missing" | "stuck" | "unknown";
+export type Prev = { date: string; count: number; partial?: boolean }; // partial: the same days of the previous week only
+export type Status = { k: Kind; label: string; why?: string; sent: number; prev: Prev | null; change: number | null; cell?: Cell };
+export const total = (c?: Cell) => (c ? c.sent : 0); // weekly emails that actually went out that week
+export const weekEnd = (s: string) => addDays(weekStart(s), 6); // Sunday
 
-// Previous send = the most recent earlier send day on which emails actually went out
+// Previous send = the most recent earlier week in which emails actually went out
 // (a week with nothing sent is skipped so it doesn't distort the comparison)
-function previous(sends: Sends, p: Scheduled, beforeDate: string) {
+function previous(sends: Sends, p: Scheduled, beforeDate: string): Prev | null {
   const e = Object.entries(sends[p.id] || {}).filter(([d, c]) => d < beforeDate && total(c) > 0).sort(([a], [b]) => a.localeCompare(b)).at(-1);
   return e ? { date: e[0], count: total(e[1]) } : null;
 }
+// Emails still listed as waiting long after they were due. Some may have gone out anyway (overdueSent): Mautic sent them
+// but did not mark the step done, so those contacts' next emails are never scheduled.
+export const stuckOf = (c: Cell) => ({ notSent: c.overdueSent == null ? null : Math.max(0, c.overdue - c.overdueSent), unrecorded: c.overdueSent ?? 0 });
+function stuckText(c: Cell) {
+  const { notSent, unrecorded } = stuckOf(c);
+  if (notSent == null) return [`${num(c.overdue)} ${c.overdue === 1 ? "email" : "emails"} due this week ${c.overdue === 1 ? "is" : "are"} still listed as waiting in Mautic.`];
+  return [notSent > 0 && `${num(notSent)} ${notSent === 1 ? "email" : "emails"} due this week did not go out.`,
+    unrecorded > 0 && `${num(unrecorded)} went out but Mautic still lists them as waiting, so those contacts' next emails are not scheduled.`].filter(Boolean) as string[];
+}
+
 export function statusFor(sends: Sends, p: Scheduled, date: string, now = Date.now()): Status {
-  const t = fmtDate(new Date(now)), c = sends[p.id]?.[date], sent = total(c), prev = previous(sends, p, date);
-  const change = prev && sent > 0 ? Math.round(((sent - prev.count) / prev.count) * 100) : null;
+  const t = fmtDate(new Date(now)), c = sends[p.id]?.[date], sent = total(c);
+  // A week still in progress is compared with the same days of the week before, not with that whole week.
+  const inProgress = weekEnd(date) > t;
+  let prev = previous(sends, p, date);
+  if (inProgress && c?.prevSpan && prev?.date === addDays(date, -7)) prev = { date: prev.date, count: c.prevSpan, partial: true };
+  const change = prev && sent > 0 && (!inProgress || prev.partial) ? Math.round(((sent - prev.count) / prev.count) * 100) : null;
   const b = { sent, prev, change, cell: c };
   const day = DAYNAMES[weekday(date)];
   if (date > t) return { ...b, k: "upcoming", label: "Upcoming" };
-  if (!c) return { ...b, k: "unknown", label: "Not checked", why: "This day could not be checked in Mautic. Click Refresh to try again." };
-  const waiting = c.pending > 0, beforeAlert = now < alertAt(date);
+  if (!c) return { ...b, k: "unknown", label: "Not checked", why: "This week could not be checked in Mautic. Click Refresh to try again." };
+  const beforeAlert = now < alertAt(date);
   // Today's send is still going out: shown as due until the alert time, not compared with last week yet.
-  if (date === t && beforeAlert && (waiting || sent === 0))
-    return { ...b, k: "due", label: "Due today", why: sent ? `${num(sent)} sent so far, ${num(c.pending)} still to go.` : "Not sent yet today." };
-  if (waiting && sent === 0) return { ...b, k: "pending", label: "Waiting", why: `${num(c.pending)} emails due ${day} have not gone out yet.` };
-  if (sent === 0) return { ...b, k: "missing", label: "Not Sent", why: `No emails went out for ${day}.` };
+  if (date === t && beforeAlert && (c.pending > 0 || c.onDay === 0))
+    return { ...b, k: "due", label: "Due today", why: c.onDay ? `${num(c.onDay)} sent so far, ${num(c.pending)} still to go.` : "Not sent yet today." };
+  const waiting = Math.max(c.pending, c.overdue);
+  if (sent === 0 && waiting > 0) return { ...b, k: "pending", label: "Waiting", why: `${num(waiting)} emails due ${day} have not gone out yet.` };
+  if (sent === 0) return { ...b, k: "missing", label: "Not Sent", why: `No emails went out in the week of ${nice(date, { month: "short", day: "numeric" })}.` };
+
   const parts: string[] = [];
+  if (sent !== c.onDay) parts.push(`${num(c.onDay)} sent on ${day}, ${num(sent - c.onDay)} on other days this week.`);
   let lateLabel = "Sent Late";
   if (c.late > 0 && c.lateFirst) {
     const d1 = pacificDay(c.lateFirst), delay = daysBetween(date, d1);
@@ -110,12 +153,19 @@ export function statusFor(sends: Sends, p: Scheduled, date: string, now = Date.n
     // Rolling campaigns send each next email 7 days after the last one, so a late email moves the contact's later emails too.
     if (p.rolling) { lateLabel = "Out of Sequence"; parts.push(`Upcoming follow-up emails will now go out on ${DAYNAMES[weekday(d1)]}.`); }
   }
-  if (waiting) parts.push(`${num(c.pending)} still waiting.`);
-  const lateShare = (c.late / sent) * 100;
-  if (lateShare > SEND_MONITOR.latePercent) return { ...b, k: "late", label: lateLabel, why: parts.join(" ") };
-  if (change !== null && change < -SEND_MONITOR.dropAlertPercent)
-    return { ...b, k: "low", label: "Sent", why: [`${Math.abs(change)}% fewer emails than the last send (${num(prev!.count)}).`, ...parts].join(" ") };
-  return { ...b, k: "sent", label: "Sent", why: parts.length ? parts.join(" ") : undefined };
+  const stuck = c.overdue >= SEND_MONITOR.stuckMin;
+  if (c.overdue > 0 && !stuck) parts.push(...stuckText(c));
+  else if (c.pending > 0 && !stuck) parts.push(`${num(c.pending)} still waiting.`);
+  const tail = c.welcome ? [`Plus ${num(c.welcome)} welcome ${c.welcome === 1 ? "email" : "emails"} (first email after joining), not counted here.`] : [];
+  const lowText = change !== null && change < -SEND_MONITOR.dropAlertPercent
+    ? `${Math.abs(change)}% fewer emails than ${prev!.partial ? "the same days last week" : "the last send"} (${num(prev!.count)}).` : "";
+
+  if (stuck) return { ...b, k: "stuck", label: "Stuck", why: [...stuckText(c), "Check the campaign job (cron) on the Mautic server.", ...parts, ...tail].join(" ") };
+  const logged = c.logOnTime + c.late;
+  if (logged > 0 && (c.late / logged) * 100 > SEND_MONITOR.latePercent) return { ...b, k: "late", label: lateLabel, why: [...parts, ...tail].join(" ") };
+  if (lowText) return { ...b, k: "low", label: "Sent", why: [lowText, ...parts, ...tail].join(" ") };
+  const why = [...parts, ...tail];
+  return { ...b, k: "sent", label: "Sent", why: why.length ? why.join(" ") : undefined };
 }
 // This week's send day if it has passed or is today, else last week's.
 export const lastScheduled = (p: Scheduled, today = todayStr()) => scheduledDates(p, today).filter((d) => d <= today).at(-1)!;
@@ -129,7 +179,9 @@ export function nextSend(sends: Sends, p: Scheduled, nextQueued?: string | null,
   return d;
 }
 // The latest scheduled send of each product (this week or last) that needs attention.
-export const ALERT: Kind[] = ["missing", "pending", "late", "low"];
+export const ALERT: Kind[] = ["missing", "pending", "stuck", "late", "low"];
+// Alerts that mean contacts did not get their email (shown in red and counted on the sidebar badge).
+export const isBad = (k: Kind) => k === "missing" || k === "pending" || k === "stuck";
 export function issues(sends: Sends, ps: Scheduled[], now = Date.now()) {
   const t = fmtDate(new Date(now)), ws = weekStart(t);
   return ps.map((p) => { const d = lastScheduled(p, t); return { p, d, s: statusFor(sends, p, d, now) }; })

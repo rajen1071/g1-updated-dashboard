@@ -2,13 +2,13 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { forget, getJson, KEYS, sendsUrl } from "@/lib/client";
 import { INSTANCES } from "@/lib/instances";
-import { addDays, alertText, DAYNAMES, daysBetween, pacificDay, instName, issues, Kind, lastScheduled, nextSend, nice, SCHEDULE, SEND_MONITOR, Sends, short, Status, statusFor, todayStr, total, weekday, weekStart } from "@/lib/sendMonitor";
+import { addDays, alertText, DAYNAMES, daysBetween, pacificDay, instName, isBad, issues, Kind, lastScheduled, nextSend, nice, SCHEDULE, SEND_MONITOR, Sends, short, Status, statusFor, todayStr, weekday, weekStart } from "@/lib/sendMonitor";
 import { Loading } from "./ui";
 
 const n = (x: number) => (+x).toLocaleString("en-US");
-const ORDER: Record<Kind, number> = { missing: 0, pending: 1, late: 2, low: 3, unknown: 4, due: 5, sent: 6, upcoming: 7 };
-// Small icon per status: check = on time, clock = late or waiting, triangle = not sent, info = unknown.
-const ICON: Record<Kind, string> = { sent: "✓", late: "◷", pending: "◷", due: "●", missing: "!", low: "▼", unknown: "i", upcoming: "-" };
+const ORDER: Record<Kind, number> = { missing: 0, pending: 1, stuck: 2, late: 3, low: 4, unknown: 5, due: 6, sent: 7, upcoming: 8 };
+// Small icon per status: check = on time, clock = late or waiting, ! = not sent or stuck, info = unknown.
+const ICON: Record<Kind, string> = { sent: "✓", late: "◷", pending: "◷", due: "●", missing: "!", stuck: "!", low: "▼", unknown: "i", upcoming: "-" };
 
 // Explanation shown on hover, keyboard focus or tap.
 function Tip({ head, text, children, className }: { head?: string; text?: string; children: React.ReactNode; className?: string }) {
@@ -47,7 +47,7 @@ export function useSends(nonce: number, enabled = true) {
   const next: Record<string, string | null> = Object.assign({}, ...KEYS.map((k) => res[k]?.next || {}));
   // Products whose instance has not answered yet (or failed) are left out, so they are not shown as "Not sent".
   const known = SCHEDULE.filter((p) => res[p.instance]?.sends);
-  const missed = issues(sends, known).filter((x) => x.s.k === "missing" || x.s.k === "pending").length;
+  const missed = issues(sends, known).filter((x) => isBad(x.s.k)).length;
   return { res, pending, sends, next, known, missed, checked };
 }
 export const checkedText = (d: Date | null) => d ? "Last checked " + new Intl.DateTimeFormat("en-IN", { timeZone: SEND_MONITOR.timezone, hour: "numeric", minute: "2-digit" }).format(d) + " IST" : "";
@@ -59,11 +59,10 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
   const t = todayStr(), ws = weekStart(t);
 
   const issuesAll = issues(sends, known);
-  const bad = (k: Kind) => k === "missing" || k === "pending";
-  const missAll = issuesAll.filter((x) => bad(x.s.k));
+  const missAll = issuesAll.filter((x) => isBad(x.s.k));
   const prods = known.filter((p) => inst === "all" || p.instance === inst);
   const iss = issuesAll.filter((x) => prods.includes(x.p));
-  const miss = iss.filter((x) => bad(x.s.k)), late = iss.filter((x) => x.s.k === "late"), low = iss.filter((x) => x.s.k === "low");
+  const miss = iss.filter((x) => x.s.k === "missing" || x.s.k === "pending"), stuck = iss.filter((x) => x.s.k === "stuck"), late = iss.filter((x) => x.s.k === "late"), low = iss.filter((x) => x.s.k === "low");
   const dueToday = prods.filter((p) => p.weekday === weekday(t));
   const errs = KEYS.filter((k) => res[k]?.error);
 
@@ -74,13 +73,14 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
   const alertMsg = (x: (typeof iss)[number]) => {
     const s = x.s, c = s.cell!, day = DAYNAMES[weekday(x.d)];
     if (s.k === "missing") return [`No emails went out for ${day}.`, "Contacts did not get this week's email. Check that the campaign is published and running in Mautic."];
-    if (s.k === "pending") return [`${n(c.pending)} emails due ${day} have not gone out yet.`, "These contacts will not get their next email until this one sends. Check the campaign queue in Mautic."];
+    if (s.k === "pending") return [`${n(Math.max(c.pending, c.overdue))} emails due ${day} have not gone out yet.`, "These contacts will not get their next email until this one sends. Check the campaign queue in Mautic."];
+    if (s.k === "stuck") return [s.why!.split(" Check the campaign job")[0], `Check the campaign job (cron) on ${INSTANCES[x.p.instance].url.replace("https://", "")}.`];
     if (s.k === "late") {
       const d1 = pacificDay(c.lateFirst!), wd = DAYNAMES[weekday(d1)], late = daysBetween(x.d, d1);
       return [`${n(c.late)} of ${n(s.sent)} emails due ${day} went out on ${wd}, ${nice(d1, { month: "short", day: "numeric" })} (${late} day${late === 1 ? "" : "s"} late).`,
         x.p.rolling ? `Their next emails will now go on ${wd} instead of ${day}.` : `Their next emails stay on ${day}.`];
     }
-    return [`${n(s.sent)} sent vs ${n(s.prev!.count)} on ${nice(s.prev!.date, { month: "short", day: "numeric" })} (${s.change}%).`,
+    return [`${n(s.sent)} sent vs ${n(s.prev!.count)} ${s.prev!.partial ? "on the same days last week" : `in the week of ${nice(s.prev!.date, { month: "short", day: "numeric" })}`} (${s.change}%).`,
       c.pending ? `${n(c.pending)} emails are still waiting to send.` : "Every email that was due went out; fewer contacts were due this week."];
   };
   const li = (x: (typeof iss)[number]) => { const [what, mean] = alertMsg(x); return (
@@ -88,8 +88,8 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
       <div className="why" style={{ maxWidth: "none", marginTop: 1 }}>{mean}</div></li>); };
   const due = dueToday.filter((p) => statusFor(sends, p, t).k === "due");
 
-  // Sent today = emails that went out for today's send days (late emails are counted under the day they were scheduled for).
-  const sentToday = dueToday.reduce((a, p) => a + total(sends[p.id]?.[t]), 0);
+  // Sent today = weekly emails that went out today for the products whose send day is today.
+  const sentToday = dueToday.reduce((a, p) => a + (sends[p.id]?.[t]?.onDay || 0), 0);
   const next = prods.map((p) => ({ p, d: nextSend(sends, p, queued[p.id]) })).filter((x) => x.d > t).sort((a, b) => a.d.localeCompare(b.d));
   const nextD = next[0]?.d;
 
@@ -111,7 +111,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
       <Loading keys={pending.filter((k) => !res[k])} />
       {errs.map((k) => <div className="sm-alert" key={k}><div className="ic">⚠️</div><div><h3>Could not load data from Mautic</h3><div style={{ fontSize: 13 }}>{res[k].error}</div></div></div>)}
 
-      {miss.length > 0 ? <div className="sm-alert"><div className="ic">⚠️</div><div><h3>{[`${miss.length} not sent yet`, late.length && `${late.length} sent late`, low.length && `${low.length} lower than last send`].filter(Boolean).join(" · ")}</h3><ul>{[...miss, ...late, ...low].map(li)}</ul></div></div>
+      {miss.length + stuck.length > 0 ? <div className="sm-alert"><div className="ic">⚠️</div><div><h3>{[miss.length && `${miss.length} not sent yet`, stuck.length && `${stuck.length} stuck in Mautic`, late.length && `${late.length} sent late`, low.length && `${low.length} lower than last send`].filter(Boolean).join(" · ")}</h3><ul>{[...miss, ...stuck, ...late, ...low].map(li)}</ul></div></div>
         : late.length + low.length > 0 ? <div className="sm-alert warn"><div className="ic">⏱️</div><div><h3>{[late.length && `${late.length} sent late`, low.length && `${low.length} lower than last send`].filter(Boolean).join(" · ")}</h3><ul>{[...late, ...low].map(li)}</ul></div></div>
         : !prods.length ? null
         : due.length ? <div className="sm-alert warn"><div className="ic">⏳</div><div><h3>Due today: {due.map((p) => p.name).join(", ")}</h3><div style={{ fontSize: 13 }}>Checked again until {alertText(t)}.</div></div></div>
@@ -123,6 +123,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
             <div className="st">Due today: <b>{dueToday.length ? dueToday.map((p) => p.name).join(", ") : "None"}</b></div>
             <div className="st">Sent today: <b>{n(sentToday)}</b></div>
             <div className="st">Not sent: <b className={miss.length ? "red" : ""}>{miss.length}</b></div>
+            <div className="st">Stuck: <b className={stuck.length ? "red" : ""}>{stuck.length}</b></div>
             <div className="st">Sent late: <b>{late.length}</b></div>
             <div className="st">Next send: <b>{nextD ? nice(nextD, { weekday: "long" }) : "-"}</b>{nextD && <span> ({next.filter((x) => x.d === nextD).map((x) => x.p.name).join(", ")})</span>}</div>
           </div>
@@ -132,7 +133,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
               <div className={`wlab ${d === t ? "today" : ""}`}>{d === t ? "● Today" : nice(d, { weekday: "short" })} {nice(d, { month: "short", day: "numeric" })}</div>
               {prods.filter((p) => p.weekday === weekday(d)).map((p) => {
                 const s = statusFor(sends, p, d);
-                const sub = s.k === "upcoming" ? "" : s.k === "due" ? "due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "late" ? `${short(s.sent)} · ${s.label}` : short(s.sent);
+                const sub = s.k === "upcoming" ? "" : s.k === "due" ? "due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "late" || s.k === "stuck" ? `${short(s.sent)} · ${s.label}` : short(s.sent);
                 return <Tip key={p.id} className={`ch ${s.k}`} text={s.why}><i />{p.name}{sub && <> <em>{sub}</em></>}</Tip>;
               })}
             </div>))}
@@ -141,7 +142,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
 
         <div className="sm-card">
           <h2>Product send status</h2>
-          <div className="cs">Latest send vs the previous one. Hover a status for details.</div>
+          <div className="cs">Weekly emails Mautic actually sent in the week of the latest send day (Monday-Sunday), vs the previous week. Hover a status for details.</div>
           <div className="tbl-wrap"><table>
             <thead><tr><th>Product</th><th>Instance</th><th>Send day</th><th>Last scheduled</th>
               <th className="num">Sent</th><th className="num">Previous send</th><th className="num">Change</th><th>Status</th><th>Next send</th></tr></thead>
@@ -151,8 +152,8 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
                 <tr key={p.id} className={s.k === "missing" ? "bad" : ""}>
                   <td><b style={{ fontWeight: 500 }}>{p.name}</b>{p.note && <div className="why">{p.note}</div>}</td><td>{instName(p.instance)}</td>
                   <td><Tip text={rule(p)}><span className="daytag">{DAYNAMES[p.weekday]}</span>{p.rolling && <div className="why">+ 7-day follow-ups</div>}</Tip></td><td>{d === t ? "Today" : nice(d)}</td>
-                  <td className="num">{n(s.sent)}</td>
-                  <td className="num">{s.prev ? <>{n(s.prev.count)}<div className="why">{nice(s.prev.date)}</div></> : "-"}</td>
+                  <td className="num">{n(s.sent)}{!!s.cell?.welcome && <div className="why">+{n(s.cell.welcome)} welcome</div>}</td>
+                  <td className="num">{s.prev ? <>{n(s.prev.count)}<div className="why">{s.prev.partial ? "same days last wk" : nice(s.prev.date)}</div></> : "-"}</td>
                   <td className="num">{s.change === null ? "-" : <span className={`sm-chg ${s.k === "low" ? "down" : ""}`}>{s.change > 0 ? "▲ +" : s.change < 0 ? "▼ " : ""}{s.change}%</span>}</td>
                   <td><Tip text={s.why}><span className={`pill p-${s.k}`}>{ICON[s.k]} {s.label}{s.why && <span className="info" aria-hidden>ⓘ</span>}</span></Tip></td>
                   <td>{nx === t ? "Today" : nice(nx)}</td>
@@ -163,7 +164,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
 
         <div className="sm-card">
           <h2>Weekly send history</h2>
-          <div className="cs">Emails per scheduled send day, last {SEND_MONITOR.historyWeeks} weeks. Hover a cell for details.</div>
+          <div className="cs">Weekly emails Mautic actually sent each week (Monday-Sunday, any day of the week), last {SEND_MONITOR.historyWeeks} weeks. Welcome emails are not included. Hover a cell for details.</div>
           <div className="tbl-wrap"><table className="hist">
             <thead><tr><th>Product</th>{weeks.map((w) => <th key={w} style={w === ws ? { color: "var(--primary)", fontWeight: 600 } : undefined}>{w === ws ? "This wk" : "Wk of"}<br />{nice(w, { month: "short", day: "numeric" })}</th>)}</tr></thead>
             <tbody>{prods.map((p) => (
@@ -178,6 +179,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
             <span><i className="c-sent" />Sent</span>
             <span><i className="c-late" />Sent Late / Out of Sequence</span>
             <span><i className="c-low" />Sent, {thr}%+ lower</span>
+            <span><i className="c-stuck" />Stuck in Mautic</span>
             <span><i className="c-pending" />Waiting</span>
             <span><i className="c-missing" />Not Sent</span>
             <span><i className="c-due" />Due today</span>

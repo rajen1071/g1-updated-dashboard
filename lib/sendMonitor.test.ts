@@ -160,3 +160,9 @@ test("send steps include the Postal distribution steps (Timeclock campaign 530)"
   assert.equal(isSendStep({ type: "campaign.jump_to_event" }), false);
   assert.equal(isSendStep({}), false);
 });
+
+test("a past week with only waiting emails is Not Sent, not Waiting (Timeclock week of Nov 17)", () => {
+  const s = statusFor(S(tue.id, { "2026-11-03": c(0, { pending: 1968, overdue: 1968, welcome: 633 }) }), tue, "2026-11-03", NOW);
+  assert.equal(s.k, "missing"); assert.equal(s.label, "Not Sent");
+  assert.match(s.why!, /1,968 emails due Tuesday are still listed as waiting in Mautic and were never sent\. Only 633 welcome emails/);
+});

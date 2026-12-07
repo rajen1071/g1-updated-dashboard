@@ -141,8 +141,12 @@ export function statusFor(sends: Sends, p: Scheduled, date: string, now = Date.n
   if (date === t && beforeAlert && (c.pending > 0 || c.onDay === 0))
     return { ...b, k: "due", label: "Due today", why: c.onDay ? `${num(c.onDay)} sent so far, ${num(c.pending)} still to go.` : "Not sent yet today." };
   const waiting = Math.max(c.pending, c.overdue);
+  // Once the week is over, emails still listed as waiting were missed, not on their way (e.g. Timeclock's old campaign 337).
+  const onlyWelcome = c.welcome ? ` Only ${num(c.welcome)} welcome ${c.welcome === 1 ? "email" : "emails"} (first email after joining) went out.` : "";
+  if (sent === 0 && waiting > 0 && weekEnd(date) < t)
+    return { ...b, k: "missing", label: "Not Sent", why: `No weekly emails went out in the week of ${nice(date, { month: "short", day: "numeric" })}. ${num(waiting)} emails due ${day} are still listed as waiting in Mautic and were never sent.${onlyWelcome}` };
   if (sent === 0 && waiting > 0) return { ...b, k: "pending", label: "Waiting", why: `${num(waiting)} emails due ${day} have not gone out yet.` };
-  if (sent === 0) return { ...b, k: "missing", label: "Not Sent", why: `No emails went out in the week of ${nice(date, { month: "short", day: "numeric" })}.` };
+  if (sent === 0) return { ...b, k: "missing", label: "Not Sent", why: `No weekly emails went out in the week of ${nice(date, { month: "short", day: "numeric" })}.${onlyWelcome}` };
 
   const parts: string[] = [];
   if (sent !== c.onDay) parts.push(`${num(c.onDay)} sent on ${day}, ${num(sent - c.onDay)} on other days this week.`);

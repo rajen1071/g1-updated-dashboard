@@ -164,15 +164,17 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
 
         <div className="sm-card">
           <h2>Weekly send history</h2>
-          <div className="cs">Weekly emails Mautic actually sent each week (Monday-Sunday, any day of the week), last {SEND_MONITOR.historyWeeks} weeks. Welcome emails are not included. Hover a cell for details.</div>
+          <div className="cs">Emails Mautic actually sent each week (Monday-Sunday, any day of the week), last {SEND_MONITOR.historyWeeks} weeks, including welcome emails. The colour shows whether the weekly emails went out on time. Hover a cell for details.</div>
           <div className="tbl-wrap"><table className="hist">
             <thead><tr><th>Product</th>{weeks.map((w) => <th key={w} style={w === ws ? { color: "var(--primary)", fontWeight: 600 } : undefined}>{w === ws ? "This wk" : "Wk of"}<br />{nice(w, { month: "short", day: "numeric" })}</th>)}</tr></thead>
             <tbody>{prods.map((p) => (
               <tr key={p.id}><td><b>{p.name}</b><span>{instName(p.instance)} · {DAYNAMES[p.weekday]}</span></td>{weeks.map((w) => {
-                const d = addDays(w, (p.weekday + 6) % 7), s = statusFor(sends, p, d);
-                const txt = s.k === "upcoming" ? "-" : s.k === "due" ? "Due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "unknown" ? "?" : short(s.sent);
-                const head = `${nice(d)}: ${s.label}${s.sent ? ` · ${n(s.sent)}` : ""}`;
-                return <td key={w}><Tip className={`cell c-${s.k}`} head={head} text={s.why}>{s.k !== "upcoming" && <span className="ico" aria-hidden>{ICON[s.k]}</span>}{txt}</Tip></td>;
+                // The cell counts every email of the week: weekly emails plus welcome emails (status still judges the weekly ones).
+                const d = addDays(w, (p.weekday + 6) % 7), s = statusFor(sends, p, d), wel = s.cell?.welcome || 0, all = s.sent + wel;
+                const txt = s.k === "upcoming" ? "-" : s.k === "due" ? "Due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "unknown" ? "?" : short(all);
+                const head = `${nice(d)}: ${s.label}${s.sent ? ` · ${n(all)}` : ""}`;
+                const text = [wel && s.sent ? `${n(all)} emails in all: ${n(s.sent)} weekly + ${n(wel)} welcome (first email after joining).` : "", (s.why || "").replace(/\s*Plus [\d,]+ welcome emails? \(first email after joining\), not counted here\./, "")].filter(Boolean).join(" ");
+                return <td key={w}><Tip className={`cell c-${s.k}`} head={head} text={text || undefined}>{s.k !== "upcoming" && <span className="ico" aria-hidden>{ICON[s.k]}</span>}{txt}</Tip></td>;
               })}</tr>))}</tbody>
           </table></div>
           <div className="sm-legend">

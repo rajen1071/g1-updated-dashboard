@@ -161,8 +161,46 @@ test("send steps include the Postal distribution steps (Timeclock campaign 530)"
   assert.equal(isSendStep({}), false);
 });
 
-test("a past week with only waiting emails is Not Sent, not Waiting (Timeclock week of Nov 17)", () => {
-  const s = statusFor(S(tue.id, { "2026-11-03": c(0, { pending: 1968, overdue: 1968, welcome: 633 }) }), tue, "2026-11-03", NOW);
-  assert.equal(s.k, "missing"); assert.equal(s.label, "Not Sent");
-  assert.match(s.why!, /1,968 emails due Tuesday are still listed as waiting in Mautic and were never sent\. Only 633 welcome emails/);
+/* Each email belongs to the week it was due */
+test("emails sent in a later week count in the week they were due, and are taken out of the week they went out", () => {
+  // Scheduling: emails due Nov 3 were stuck and Mautic sent them on Mon Nov 9 (next week)
+  const sends = S(tue.id, { "2026-11-03": c(100, { lateOut: 400, lateOutFirst: "2026-11-09 18:00:00", lateOutLast: "2026-11-09 19:00:00" }), "2026-11-10": c(900, { carriedIn: 400 }) });
+  assert.equal(total(sends[tue.id]["2026-11-03"]), 500); assert.equal(total(sends[tue.id]["2026-11-10"]), 500);
+  const s = statusFor(sends, tue, "2026-11-03", NOW);
+  assert.match(s.why!, /400 emails due this week went out in a later week \(Mon, Nov 9\) and are counted here\./);
+  assert.match(statusFor(sends, tue, "2026-11-10", NOW).why!, /400 emails sent this week were due in an earlier week and are counted in that week\./);
+});
+
+test("a replaced campaign's emails are followed contact by contact (Timeclock 337 -> 530, week of Nov 17)", () => {
+  const moved = { sent: 459, add: 459, sentFirst: "2026-12-01 18:00:00", sentLast: "2026-12-02 19:00:00", waiting: 1145, waitingFirst: "2026-12-08 18:00:00", waitingLast: "2026-12-15 18:00:00", dnc: 3, left: 180, noEmail: 5, lost: 0 };
+  const now = Date.parse("2026-12-07T15:00:00Z");
+  const s = statusFor(S(tue.id, { "2026-11-17": c(0, { logOnTime: 0, moved, welcome: 633 }) }), tue, "2026-11-17", now);
+  assert.equal(s.sent, 459); assert.equal(s.k, "late");
+  assert.match(s.why!, /459 emails due Tuesday in the replaced campaign went out later through the new campaign \(Dec 1 to Dec 2\)\./);
+  assert.match(s.why!, /1,145 emails due Tuesday in the replaced campaign are queued in the new campaign for Dec 8 to Dec 15\./);
+  assert.match(s.why!, /180 emails due Tuesday will not go out: the contact left the campaign/);
+  assert.match(s.why!, /3 emails due Tuesday will not go out: the contact unsubscribed or bounced \(Do Not Contact\)\./);
+  assert.match(s.why!, /5 emails due Tuesday: the new campaign ran the step but Mautic recorded no email\./);
+});
+
+test("nothing sent yet but queued in the new campaign is Waiting; nothing sent and nothing queued is Not Sent with the reason", () => {
+  const now = Date.parse("2026-12-07T15:00:00Z");
+  const w = statusFor(S(tue.id, { "2026-11-24": c(0, { moved: { sent: 0, add: 0, waiting: 2, waitingFirst: "2026-12-08 18:00:00", dnc: 0, left: 0, noEmail: 0, lost: 0 } }) }), tue, "2026-11-24", now);
+  assert.equal(w.k, "pending"); assert.match(w.why!, /^2 emails due Tuesday have not gone out yet\. 2 emails due Tuesday in the replaced campaign are queued in the new campaign for Tue, Dec 8\./);
+  const n = statusFor(S(tue.id, { "2026-11-24": c(0, { welcome: 2242, due: 40, moved: { sent: 0, add: 0, waiting: 0, dnc: 0, left: 2, noEmail: 0, lost: 0 } }) }), tue, "2026-11-24", now);
+  assert.equal(n.k, "missing"); assert.match(n.why!, /2 emails due Tuesday will not go out: the contact left the campaign.*Only 2,242 emails of the welcome step/);
+});
+
+test("emails still in a live campaign's queue long after they were due, with nothing sent: Stuck", () => {
+  const s = statusFor(S(tue.id, { "2026-11-03": c(0, { pending: 1968, overdue: 1968 }) }), tue, "2026-11-03", NOW);
+  assert.equal(s.k, "stuck"); assert.match(s.why!, /Check the campaign job \(cron\)/);
+});
+
+test("the week a campaign was replaced, with hardly anything due, is 'Nothing due', not a failure (Timeclock Nov 24)", () => {
+  const now = Date.parse("2026-12-07T15:00:00Z");
+  const s = statusFor(S(tue.id, { "2026-11-24": c(0, { logOnTime: 0, welcome: 2242, due: 2, live: true, moved: { sent: 0, add: 0, waiting: 0, dnc: 0, left: 0, noEmail: 2, lost: 0 } }) }), tue, "2026-11-24", now);
+  assert.equal(s.k, "none"); assert.equal(s.label, "Nothing due"); assert.equal(isBad(s.k), false);
+  assert.match(s.why!, /^Only 2 emails were due in the week of Nov 24\..*Only 2,242 emails of the welcome step/);
+  // with no published campaign left, nothing due is a real problem
+  assert.equal(statusFor(S(tue.id, { "2026-11-24": c(0, { due: 0, live: false }) }), tue, "2026-11-24", now).k, "missing");
 });

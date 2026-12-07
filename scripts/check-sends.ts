@@ -7,7 +7,7 @@
 import { GET } from "../app/api/sends/route";
 import { INSTANCES } from "../lib/instances";
 import { count, mget, runPool } from "../lib/mautic";
-import { addDays, DAYNAMES, isSendStep, SCHEDULE, scheduledDates, Sends, statusFor, todayStr, utcBounds, weekStart } from "../lib/sendMonitor";
+import { addDays, DAYNAMES, isSendStep, SCHEDULE, scheduledDates, Sends, statusFor, todayStr, total, utcBounds, weekStart } from "../lib/sendMonitor";
 
 const WEEKS = Number(process.env.CHECK_WEEKS || 4);
 const fails: string[] = [];
@@ -36,7 +36,7 @@ const sentIn = (key: string, ev: string, day: string) => {
       const welcome = evs.map((l) => l[0]).filter((v) => v && v.triggerMode === "interval" && ["h", "i"].includes(v.triggerIntervalUnit));
       const weekly = evs.flat().filter((v) => !welcome.includes(v)).map((v) => v.id).join(","), wel = welcome.map((v) => v.id).join(",");
       console.log(`\n=== ${p.name}: campaigns ${p.campaigns.join(", ")}, send day ${DAYNAMES[p.weekday]}${p.rolling ? " (rolling)" : ""}; ${weekly.split(",").filter(Boolean).length} weekly steps, welcome step ${wel || "none"}`);
-      console.log("  send day     status            sent  on day  other  welcome  waiting  stuck(not sent/unrecorded)   Mautic re-count (sent / on day / welcome)");
+      console.log("  send day     status            sent  on day  other  welcome  waiting  stuck(not sent/unrecorded)   Mautic re-count (sent / on day / welcome)        | due-week total = sent - carriedIn + lateOut + moved; moved sent/waiting/dnc/left/noEmail/lost");
       const days = scheduledDates(p).slice(-WEEKS).filter((d) => d <= t);
       const recount = await runPool(days.map((d) => async () => {
         const week = Array.from({ length: 7 }, (_, i) => addDays(weekStart(d), i));
@@ -58,7 +58,7 @@ const sentIn = (key: string, ev: string, day: string) => {
           check(c.prevSpan == null || d >= weekStart(t), `${where}: same-days comparison on a finished week`),
           check(s.k !== "unknown", `${where}: status unknown`)].every(Boolean);
         const stuck = c.overdue ? `${c.overdue} (${c.overdueSent == null ? "?" : c.overdue - c.overdueSent}/${c.overdueSent ?? "?"})` : "-";
-        console.log(`  ${d}   ${s.label.padEnd(16)}${String(c.sent).padStart(6)}${String(c.onDay).padStart(8)}${String(c.sent - c.onDay).padStart(7)}${String(c.welcome).padStart(9)}${String(c.pending).padStart(9)}  ${stuck.padEnd(27)}  ${r.sent} / ${r.onDay} / ${r.welcome}  ${ok ? "ok" : "MISMATCH"}`);
+        console.log(`  ${d}   ${s.label.padEnd(16)}${String(c.sent).padStart(6)}${String(c.onDay).padStart(8)}${String(c.sent - c.onDay).padStart(7)}${String(c.welcome).padStart(9)}${String(c.pending).padStart(9)}  ${stuck.padEnd(27)}  ${r.sent} / ${r.onDay} / ${r.welcome}  ${ok ? "ok" : "MISMATCH"}`.padEnd(150) + `| ${total(c)} = ${c.sent} - ${c.carriedIn || 0} + ${c.lateOut || 0} + ${c.moved?.add || 0}${c.moved ? `; moved ${c.moved.sent}/${c.moved.waiting}/${c.moved.dnc}/${c.moved.left}/${c.moved.noEmail}/${c.moved.lost}` : ""}`);
       });
     }
   }

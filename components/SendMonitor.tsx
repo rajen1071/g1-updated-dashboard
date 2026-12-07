@@ -6,9 +6,9 @@ import { addDays, alertText, DAYNAMES, daysBetween, pacificDay, instName, isBad,
 import { Loading } from "./ui";
 
 const n = (x: number) => (+x).toLocaleString("en-US");
-const ORDER: Record<Kind, number> = { missing: 0, pending: 1, stuck: 2, late: 3, low: 4, unknown: 5, due: 6, sent: 7, upcoming: 8 };
+const ORDER: Record<Kind, number> = { missing: 0, pending: 1, stuck: 2, late: 3, low: 4, unknown: 5, due: 6, sent: 7, none: 8, upcoming: 9 };
 // Small icon per status: check = on time, clock = late or waiting, ! = not sent or stuck, info = unknown.
-const ICON: Record<Kind, string> = { sent: "✓", late: "◷", pending: "◷", due: "●", missing: "!", stuck: "!", low: "▼", unknown: "i", upcoming: "-" };
+const ICON: Record<Kind, string> = { sent: "✓", late: "◷", pending: "◷", due: "●", missing: "!", stuck: "!", low: "▼", unknown: "i", upcoming: "-", none: "○" };
 
 // Explanation shown on hover, keyboard focus or tap.
 function Tip({ head, text, children, className }: { head?: string; text?: string; children: React.ReactNode; className?: string }) {
@@ -133,7 +133,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
               <div className={`wlab ${d === t ? "today" : ""}`}>{d === t ? "● Today" : nice(d, { weekday: "short" })} {nice(d, { month: "short", day: "numeric" })}</div>
               {prods.filter((p) => p.weekday === weekday(d)).map((p) => {
                 const s = statusFor(sends, p, d);
-                const sub = s.k === "upcoming" ? "" : s.k === "due" ? "due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "late" || s.k === "stuck" ? `${short(s.sent)} · ${s.label}` : short(s.sent);
+                const sub = s.k === "upcoming" ? "" : s.k === "due" ? "due" : s.k === "missing" ? "Not Sent" : s.k === "none" ? "Nothing due" : s.k === "pending" ? "Waiting" : s.k === "late" || s.k === "stuck" ? `${short(s.sent)} · ${s.label}` : short(s.sent);
                 return <Tip key={p.id} className={`ch ${s.k}`} text={s.why}><i />{p.name}{sub && <> <em>{sub}</em></>}</Tip>;
               })}
             </div>))}
@@ -171,7 +171,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
               <tr key={p.id}><td><b>{p.name}</b><span>{instName(p.instance)} · {DAYNAMES[p.weekday]}</span></td>{weeks.map((w) => {
                 // The cell counts every email of the week: weekly emails plus welcome emails (status still judges the weekly ones).
                 const d = addDays(w, (p.weekday + 6) % 7), s = statusFor(sends, p, d), wel = s.cell?.welcome || 0, all = s.sent + wel;
-                const txt = s.k === "upcoming" ? "-" : s.k === "due" ? "Due" : s.k === "missing" ? "Not Sent" : s.k === "pending" ? "Waiting" : s.k === "unknown" ? "?" : short(all);
+                const txt = s.k === "upcoming" ? "-" : s.k === "due" ? "Due" : s.k === "missing" ? "Not Sent" : s.k === "none" ? "Nothing due" : s.k === "pending" ? "Waiting" : s.k === "unknown" ? "?" : short(all);
                 const head = `${nice(d)}: ${s.label}${s.sent ? ` · ${n(all)}` : ""}`;
                 const text = [wel && s.sent ? `${n(all)} emails in all: ${n(s.sent)} weekly + ${n(wel)} welcome (first email after joining).` : "", (s.why || "").replace(/\s*Plus [\d,]+ welcome emails? \(first email after joining\), not counted here\./, "")].filter(Boolean).join(" ");
                 return <td key={w}><Tip className={`cell c-${s.k}`} head={head} text={text || undefined}>{s.k !== "upcoming" && <span className="ico" aria-hidden>{ICON[s.k]}</span>}{txt}</Tip></td>;
@@ -184,6 +184,7 @@ export default function SendMonitor({ data }: { data: ReturnType<typeof useSends
             <span><i className="c-stuck" />Stuck in Mautic</span>
             <span><i className="c-pending" />Waiting</span>
             <span><i className="c-missing" />Not Sent</span>
+            <span><i className="c-none" />Nothing due</span>
             <span><i className="c-due" />Due today</span>
             <span><i className="c-upcoming" />Upcoming</span>
           </div>

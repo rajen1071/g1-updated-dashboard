@@ -15,8 +15,9 @@ function once<T>(k: string, f: () => Promise<T>): Promise<T> {
 const utcText = (t: number) => new Date(t).toISOString().slice(0, 19).replace("T", " ");
 // weekly / welcome: comma-separated event ids of all the product's campaigns (sent emails are counted for all of them).
 // waits: the weekly steps per campaign. A published campaign's waiting emails are "pending" or "stuck". Mautic never runs
-// the queue of an unpublished (replaced) campaign again, so its emails that were still waiting when it was turned off
-// (before) are followed contact by contact instead (see orphans); the ones due later moved to the new campaign.
+// the queue of an unpublished (replaced) campaign again, so the emails it still had queued are followed contact by contact
+// instead (see orphans), each in the week the old campaign had it due: the ones overdue when it was turned off (before) and
+// the ones due later, which the new campaign usually sends at another time (it restarts every contact's 7-day wait).
 // mail: the email each send step sends (to recognise the same email in the new campaign).
 type Wait = { c: number; ev: string; off?: true; before?: string }; // off: campaign unpublished (before: when, if the audit log says)
 // fam: every A/B variant (and translation) of those emails -> the step's email. A contact gets one of the variants,
@@ -97,23 +98,24 @@ async function sentAnyway(key: string, where: W[], since: string): Promise<numbe
   return r ? emailsFor(key, r, since) : undefined;
 }
 
-// Emails of a replaced (unpublished) campaign that were still waiting when it was turned off, each followed contact by
+// Emails a replaced (unpublished) campaign still had queued, each followed contact by
 // contact: did the same email reach the contact later (and from which step), is it queued in the new campaign, or did
 // the contact leave the new campaign? Saved for an hour (the answers change as the new campaign sends).
 type Orphan = { lead: string; email: string; due: string; sent?: string; inE?: boolean; queued?: string; dnc?: boolean; left?: boolean; noEmail?: boolean };
 const root = (s: Steps, id: unknown) => s.fam?.[String(id)] ?? String(id ?? "");
+const dueWeek = (due: string) => utcBounds(weekStart(pacificDay(due)))[0]; // start of the week an email was due (UTC text)
 // The orphans themselves (contact, email, due time). A replaced campaign no longer changes, so they are kept for good
 // (a Refresh does not clear them); the key has the history window and the campaigns' state, so a change is counted again.
-const orphanList = (key: string, p: Scheduled, s: Steps, from: string) => {
+// Due from the start of the history window to the end of this week (from, to).
+const orphanList = (key: string, p: Scheduled, s: Steps, from: string, to: string) => {
   const off = s.waits.filter((g) => g.off);
-  return off.length ? once(`orph|${key}|${p.id}`, () => loadOrphans(key, s, off, `sends-orphans|${key}|${p.id}|${from}|${JSON.stringify(s.waits)}`, from)) : Promise.resolve([] as Orphan[]);
+  return off.length ? once(`orph|${key}|${p.id}`, () => loadOrphans(key, s, off, `sends-orphans2|${key}|${p.id}|${from}|${to}|${JSON.stringify(s.waits)}`, from, to)) : Promise.resolve([] as Orphan[]);
 };
-async function loadOrphans(key: string, s: Steps, off: Wait[], ck: string, from: string): Promise<Orphan[]> {
+async function loadOrphans(key: string, s: Steps, off: Wait[], ck: string, from: string, to: string): Promise<Orphan[]> {
   const hit = await keepGet(ck);
   if (hit != null) return hit;
-  const nowT = utcText(Date.now());
   const raw = await Promise.all(off.map((g) => rows(key, LOG, [{ col: "event_id", expr: "in", val: g.ev }, { col: "is_scheduled", expr: "eq", val: 1 },
-    { col: "trigger_date", expr: "gte", val: from }, { col: "trigger_date", expr: "lt", val: g.before ?? nowT }], "id", 40000)));
+    { col: "trigger_date", expr: "gte", val: from }, { col: "trigger_date", expr: "lt", val: to }], "id", 40000)));
   if (raw.some((r) => r === null)) return [];
   const byKey = new Map<string, Orphan>();
   for (const r of raw.flat() as any[]) {
@@ -128,7 +130,7 @@ async function loadOrphans(key: string, s: Steps, off: Wait[], ck: string, from:
 const resolve = (key: string, p: Scheduled, s: Steps, from: string, base: Orphan[]) =>
   base.length ? once(`res|${key}|${p.id}`, () => resolveNow(key, p, s, from, base)) : Promise.resolve([] as Orphan[]);
 async function resolveNow(key: string, p: Scheduled, s: Steps, from: string, base: Orphan[]): Promise<Orphan[]> {
-  const ck = `sends-orphans-done2|${key}|${p.id}|${from}|${Math.floor(Date.now() / 36e5)}`, hit = await cacheGet(ck);
+  const ck = `sends-orphans-done4|${key}|${p.id}|${from}|${Math.floor(Date.now() / 36e5)}`, hit = await cacheGet(ck);
   if (hit != null) return hit;
   const list = base.map((o) => ({ lead: o.lead, email: o.email, due: o.due }) as Orphan);
   const roots = new Set(list.map((o) => o.email));
@@ -146,8 +148,9 @@ async function resolveNow(key: string, p: Scheduled, s: Steps, from: string, bas
     const inCampaign = new Set((mem || []).filter((x: any) => String(x.manually_removed) !== "1").map((x: any) => String(x.lead_id)));
     const isDnc = new Set((dnc || []).map((x: any) => String(x.lead_id)));
     for (const o of leads.flatMap((l) => byLead.get(l)!)) {
-      // 1. the same email (any variant) reached the contact after it was due
-      const got = (st || []).filter((x: any) => String(x.lead_id) === o.lead && root(s, x.email_id) === o.email && x.date_sent >= o.due).sort((a: any, b: any) => a.date_sent.localeCompare(b.date_sent))[0];
+      // 1. the same email (any variant) reached the contact in the week it was due or later (the new campaign may send it
+      //    a few hours before the old one would have: Timeclock 530 sent at 16:00 what 337 had queued for 18:00)
+      const got = (st || []).filter((x: any) => String(x.lead_id) === o.lead && root(s, x.email_id) === o.email && x.date_sent >= dueWeek(o.due)).sort((a: any, b: any) => a.date_sent.localeCompare(b.date_sent))[0];
       if (got) { o.sent = got.date_sent; o.inE = got.source === "campaign.event" && E.has(String(got.source_id)); continue; }
       const mine = (lg || []).filter((x: any) => String(x.lead_id) === o.lead && root(s, s.mail[String(x.event_id)]) === o.email);
       // 2. queued for that email in the new campaign
@@ -173,9 +176,11 @@ function applyOrphans(out: Record<string, Cell>, p: Scheduled, list: Orphan[]) {
     const dk = sendDay(o.due), c = out[dk];
     const m: Moved | null = c ? (c.moved ||= { sent: 0, add: 0, waiting: 0, dnc: 0, left: 0, noEmail: 0, lost: 0 }) : null;
     if (o.sent) {
-      const sk = sendDay(o.sent), counted = o.inE && sk === dk; // already in that week's sent
-      if (m) { m.sent++; span(m, "sent", o.sent); if (!counted) m.add++; }
-      if (o.inE && sk !== dk && out[sk]) out[sk].carriedIn = (out[sk].carriedIn || 0) + 1;
+      const sk = sendDay(o.sent);
+      // Went out in the week it was due: on time. A weekly step's email is already in that week's sent.
+      if (sk === dk) { if (m && !o.inE) m.add++; continue; }
+      if (m) { m.sent++; span(m, "sent", o.sent); m.add++; }
+      if (o.inE && out[sk]) out[sk].carriedIn = (out[sk].carriedIn || 0) + 1;
     } else if (m) {
       if (o.queued) { m.waiting++; span(m, "waiting", o.queued); } else if (o.dnc) m.dnc++; else if (o.left) m.left++; else if (o.noEmail) m.noEmail++; else m.lost++;
     }
@@ -199,8 +204,8 @@ async function week(key: string, s: Steps, d: string, now: number, skip: Set<str
   const logSum = (ws: W[][]) => Promise.all(ws.map((w) => count(key, LOG, w))).then((a) => a.reduce((x, y) => x + y, 0));
   // A week still in progress is compared with the same days of the week before (up to this moment, a week earlier).
   const inProgress = WT > nowT, [PF] = utcBounds(addDays(weekStart(d), -7));
-  // Due this week: every campaign's weekly steps; a replaced campaign only until it was turned off (the rest moved).
-  const dueW = s.waits.map((g): W[] => [{ col: "event_id", expr: "in", val: g.ev }, { col: "trigger_date", expr: "gte", val: WF }, { col: "trigger_date", expr: "lt", val: g.before && g.before < WT ? g.before : WT }]);
+  // Due this week: every campaign's weekly steps (a replaced campaign's too: its queued emails are followed as orphans).
+  const dueW = s.waits.map((g): W[] => [{ col: "event_id", expr: "in", val: g.ev }, { col: "trigger_date", expr: "gte", val: WF }, { col: "trigger_date", expr: "lt", val: WT }]);
   const [sent, onDay, welcome, logOnTime, late, pending, overdue, prevSpan, nOut, nIn, dueAll] = await Promise.all([
     sentBetween(key, s.weekly, WF, WT), sentBetween(key, s.weekly, F, T), sentBetween(key, s.welcome, WF, WT),
     log([...done, { col: "date_triggered", expr: "gte", val: F }, { col: "date_triggered", expr: "lt", val: T }]), log(lateW),
@@ -234,8 +239,8 @@ async function sends(key: string, dates: (d: string) => boolean): Promise<Sends>
   const ps = SCHEDULE.filter((p) => p.instance === key), now = Date.now();
   const ev = Object.fromEntries(await Promise.all(ps.map(async (p) => [p.id, await steps(key, p)])));
   // Orphans of the whole history window, so a week also learns about emails that went out in another week.
-  const [from] = utcBounds(weekStart(scheduledDates(ps[0] || SCHEDULE[0])[0]));
-  const base: Record<string, Orphan[]> = Object.fromEntries(await Promise.all(ps.map(async (p) => [p.id, await orphanList(key, p, ev[p.id], from)])));
+  const [from] = utcBounds(weekStart(scheduledDates(ps[0] || SCHEDULE[0])[0])), [, to] = utcBounds(weekEnd(todayStr()));
+  const base: Record<string, Orphan[]> = Object.fromEntries(await Promise.all(ps.map(async (p) => [p.id, await orphanList(key, p, ev[p.id], from, to)])));
   const skip: Record<string, Set<string>> = Object.fromEntries(ps.map((p) => [p.id, new Set(base[p.id].map((o) => `${o.lead}|${o.email}`))]));
   const resolving = Promise.all(ps.map(async (p) => [p.id, await resolve(key, p, ev[p.id], from, base[p.id])] as const));
   const all = ps.flatMap((p) => scheduledDates(p).filter(dates).map((d) => ({ p, d })));

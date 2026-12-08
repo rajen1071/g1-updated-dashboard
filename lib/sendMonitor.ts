@@ -26,12 +26,14 @@ export type Scheduled = { id: string; name: string; instance: string; weekday: n
 export const SCHEDULE: Scheduled[] = [
   { id: "payroll", name: "Payroll", instance: "payroll", weekday: 1, campaigns: [7], rolling: true },
   { id: "accounting", name: "Accounting", instance: "accounting", weekday: 2, campaigns: [4], rolling: false },
-  { id: "scheduling", name: "Scheduling", instance: "altametrics", weekday: 2, campaigns: [332], rolling: true },
+  // Scheduling: the nurture campaign is 533 "22104 | Buying Intent Campaign | Email Distribution | HR and Scheduling" (replaced 332 on 2026-12-08).
+  { id: "scheduling", name: "Scheduling", instance: "altametrics", weekday: 2, campaigns: [533, 332], rolling: true },
   // Timeclock: the nurture campaign is 530 "22105 | Buying Intent Campaign | Email Distribution | Timeclock" (replaced 337 on 2026-11-24).
   // It sends with the Postal "Send Distribution Email" steps (see isSendStep).
   { id: "timeclock", name: "Timeclock", instance: "altametrics", weekday: 2, campaigns: [530, 337], rolling: true },
-  // Operations (formerly Inventory): the eBooks are filed under 25206 | Operations; the nurture campaign is 529 "22106-001 Operations" (replaced 335).
-  { id: "inventory", name: "Operations", instance: "altametrics", weekday: 2, campaigns: [529, 335], rolling: true },
+  // Operations (formerly Inventory): the eBooks are filed under 25206 | Operations; the nurture campaign is 532
+  // "22106 | Buying Intent Campaign | Email Distribution | Operations" (replaced 529 on 2026-12-08, which replaced 335).
+  { id: "inventory", name: "Operations", instance: "altametrics", weekday: 2, campaigns: [532, 529, 335], rolling: true },
   { id: "pos", name: "POS", instance: "plumpos", weekday: 3, campaigns: [9, 10], rolling: false },
   { id: "music", name: "Music", instance: "plumpos", weekday: 3, campaigns: [8], rolling: false },
 ];
@@ -160,7 +162,7 @@ const emails = (n: number) => `${num(n)} ${n === 1 ? "email" : "emails"}`;
 function movedText(m: Moved | undefined, day: string) {
   if (!m) return [];
   return [m.sent > 0 && `${emails(m.sent)} due ${day} in the replaced campaign went out later through the new campaign (${dayRange(m.sentFirst, m.sentLast)}).`,
-    m.waiting > 0 && `${emails(m.waiting)} due ${day} in the replaced campaign ${m.waiting === 1 ? "is" : "are"} queued in the new campaign for ${dayRange(m.waitingFirst, m.waitingLast)}.`,
+    m.waiting > 0 && `${emails(m.waiting)} due ${day} in the replaced campaign ${m.waiting === 1 ? "is" : "are"} queued in the new campaign for ${dayRange(m.waitingFirst, m.waitingLast)} (the new campaign started the contacts' 7-day wait again).`,
     m.dnc > 0 && `${emails(m.dnc)} due ${day} will not go out: the contact unsubscribed or bounced (Do Not Contact).`,
     m.left > 0 && `${emails(m.left)} due ${day} will not go out: the contact left the campaign (no longer in its segment, e.g. points reached the limit or the JTBD changed).`,
     m.noEmail > 0 && `${emails(m.noEmail)} due ${day}: the new campaign ran the step but Mautic recorded no email.`,
@@ -181,10 +183,11 @@ export function statusFor(sends: Sends, p: Scheduled, date: string, now = Date.n
   if (date > t) return { ...b, k: "upcoming", label: "Upcoming" };
   if (!c) return { ...b, k: "unknown", label: "Not checked", why: "This week could not be checked in Mautic. Click Refresh to try again." };
   const beforeAlert = now < alertAt(date);
-  // Today's send is still going out: shown as due until the alert time, not compared with last week yet.
-  if (date === t && beforeAlert && (c.pending > 0 || c.onDay === 0))
-    return { ...b, k: "due", label: "Due today", why: c.onDay ? `${num(c.onDay)} sent so far, ${num(c.pending)} still to go.` : "Not sent yet today." };
   const m = c.moved, moved = movedText(m, day);
+  // Today's send is still going out: shown as due until the alert time, not compared with last week yet.
+  // (Not when the week's emails sit in a new campaign's queue for another day: that is shown as Waiting below.)
+  if (date === t && beforeAlert && (c.pending > 0 || (c.onDay === 0 && !m?.waiting)))
+    return { ...b, k: "due", label: "Due today", why: [c.onDay ? `${num(c.onDay)} sent so far, ${num(c.pending)} still to go.` : "Not sent yet today.", ...moved].join(" ") };
   const waiting = Math.max(c.pending, c.overdue) + (m?.waiting || 0);
   const stuck = c.overdue >= SEND_MONITOR.stuckMin;
   const onlyWelcome = c.welcome ? [`Only ${emails(c.welcome)} of the welcome step (first email after joining) went out.`] : [];
@@ -218,6 +221,10 @@ export function statusFor(sends: Sends, p: Scheduled, date: string, now = Date.n
     ? `${Math.abs(change)}% fewer emails than ${prev!.partial ? "the same days last week" : "the last send"} (${num(prev!.count)}).` : "";
 
   if (stuck) return { ...b, k: "stuck", label: "Stuck", why: [...stuckText(c), "Check the campaign job (cron) on the Mautic server.", ...parts, ...tail].join(" ") };
+  // Most of the week's emails still wait in the new campaign's queue (a campaign replaced during the week restarts each
+  // contact's wait): the week is not done, whatever went out so far.
+  if ((m?.waiting || 0) >= SEND_MONITOR.stuckMin && m!.waiting > sent)
+    return { ...b, k: "pending", label: "Waiting", why: [`${emails(waiting)} due this week ${waiting === 1 ? "has" : "have"} not gone out yet.`, ...parts, ...tail].join(" ") };
   // Late share: emails due on the send day that went out on a later day, plus the replaced campaign's emails that went out later.
   const lateN = c.late + (m?.sent || 0), logged = c.logOnTime + lateN;
   if (logged > 0 && (lateN / logged) * 100 > SEND_MONITOR.latePercent) return { ...b, k: "late", label: lateLabel, why: [...parts, ...tail].join(" ") };

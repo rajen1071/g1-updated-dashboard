@@ -142,7 +142,8 @@ test("20. rolling campaign: next send follows Mautic's queue when it is sooner",
 
 test("21. schedule: new campaign first, old one kept for history; ids unique", () => {
   assert.deepEqual(SCHEDULE.find((p) => p.id === "timeclock")!.campaigns, [530, 337]);
-  assert.deepEqual(ops.campaigns, [529, 335]);
+  assert.deepEqual(ops.campaigns, [532, 529, 335]);
+  assert.deepEqual(SCHEDULE.find((p) => p.id === "scheduling")!.campaigns, [533, 332]);
   assert.equal(new Set(SCHEDULE.map((p) => p.id)).size, SCHEDULE.length);
   SCHEDULE.forEach((p) => { assert.ok(p.campaigns.length > 0); assert.ok(p.weekday >= 0 && p.weekday <= 6); });
 });
@@ -175,9 +176,9 @@ test("a replaced campaign's emails are followed contact by contact (Timeclock 33
   const moved = { sent: 459, add: 459, sentFirst: "2026-12-01 18:00:00", sentLast: "2026-12-02 19:00:00", waiting: 1145, waitingFirst: "2026-12-08 18:00:00", waitingLast: "2026-12-15 18:00:00", dnc: 3, left: 180, noEmail: 5, lost: 0 };
   const now = Date.parse("2026-12-07T15:00:00Z");
   const s = statusFor(S(tue.id, { "2026-11-17": c(0, { logOnTime: 0, moved, welcome: 633 }) }), tue, "2026-11-17", now);
-  assert.equal(s.sent, 459); assert.equal(s.k, "late");
+  assert.equal(s.sent, 459); assert.equal(s.k, "pending"); // most of the week still waits in the new campaign
   assert.match(s.why!, /459 emails due Tuesday in the replaced campaign went out later through the new campaign \(Dec 1 to Dec 2\)\./);
-  assert.match(s.why!, /1,145 emails due Tuesday in the replaced campaign are queued in the new campaign for Dec 8 to Dec 15\./);
+  assert.match(s.why!, /1,145 emails due Tuesday in the replaced campaign are queued in the new campaign for Dec 8 to Dec 15 \(the new campaign started/);
   assert.match(s.why!, /180 emails due Tuesday will not go out: the contact left the campaign/);
   assert.match(s.why!, /3 emails due Tuesday will not go out: the contact unsubscribed or bounced \(Do Not Contact\)\./);
   assert.match(s.why!, /5 emails due Tuesday: the new campaign ran the step but Mautic recorded no email\./);
@@ -186,7 +187,7 @@ test("a replaced campaign's emails are followed contact by contact (Timeclock 33
 test("nothing sent yet but queued in the new campaign is Waiting; nothing sent and nothing queued is Not Sent with the reason", () => {
   const now = Date.parse("2026-12-07T15:00:00Z");
   const w = statusFor(S(tue.id, { "2026-11-24": c(0, { moved: { sent: 0, add: 0, waiting: 2, waitingFirst: "2026-12-08 18:00:00", dnc: 0, left: 0, noEmail: 0, lost: 0 } }) }), tue, "2026-11-24", now);
-  assert.equal(w.k, "pending"); assert.match(w.why!, /^2 emails due Tuesday have not gone out yet\. 2 emails due Tuesday in the replaced campaign are queued in the new campaign for Tue, Dec 8\./);
+  assert.equal(w.k, "pending"); assert.match(w.why!, /^2 emails due Tuesday have not gone out yet\. 2 emails due Tuesday in the replaced campaign are queued in the new campaign for Tue, Dec 8 \(/);
   const n = statusFor(S(tue.id, { "2026-11-24": c(0, { welcome: 2242, due: 40, moved: { sent: 0, add: 0, waiting: 0, dnc: 0, left: 2, noEmail: 0, lost: 0 } }) }), tue, "2026-11-24", now);
   assert.equal(n.k, "missing"); assert.match(n.why!, /2 emails due Tuesday will not go out: the contact left the campaign.*Only 2,242 emails of the welcome step/);
 });
@@ -196,11 +197,26 @@ test("emails still in a live campaign's queue long after they were due, with not
   assert.equal(s.k, "stuck"); assert.match(s.why!, /Check the campaign job \(cron\)/);
 });
 
-test("the week a campaign was replaced, with hardly anything due, is 'Nothing due', not a failure (Timeclock Nov 24)", () => {
+test("a week with hardly anything due is 'Nothing due', not a failure", () => {
   const now = Date.parse("2026-12-07T15:00:00Z");
   const s = statusFor(S(tue.id, { "2026-11-24": c(0, { logOnTime: 0, welcome: 2242, due: 2, live: true, moved: { sent: 0, add: 0, waiting: 0, dnc: 0, left: 0, noEmail: 2, lost: 0 } }) }), tue, "2026-11-24", now);
   assert.equal(s.k, "none"); assert.equal(s.label, "Nothing due"); assert.equal(isBad(s.k), false);
   assert.match(s.why!, /^Only 2 emails were due in the week of Nov 24\..*Only 2,242 emails of the welcome step/);
   // with no published campaign left, nothing due is a real problem
   assert.equal(statusFor(S(tue.id, { "2026-11-24": c(0, { due: 0, live: false }) }), tue, "2026-11-24", now).k, "missing");
+});
+
+test("campaign replaced during the week: emails queued in the new campaign for next week show as Waiting (Scheduling Dec 8)", () => {
+  const now = Date.parse("2026-12-08T19:00:00Z"); // Tuesday, before the alert time
+  const mv = { sent: 0, add: 0, waiting: 3178, waitingFirst: "2026-12-15 16:00:00", waitingLast: "2026-12-15 17:00:00", dnc: 0, left: 12, noEmail: 0, lost: 0 };
+  const s = statusFor(S(tue.id, { "2026-12-08": c(5, { onDay: 0, logOnTime: 0, moved: mv }) }), tue, "2026-12-08", now);
+  assert.equal(s.k, "pending"); assert.equal(isBad(s.k), true);
+  assert.match(s.why!, /^3,178 emails due this week have not gone out yet\./);
+  assert.match(s.why!, /3,178 emails due Tuesday in the replaced campaign are queued in the new campaign for .*Dec 15/);
+  assert.match(s.why!, /started the contacts' 7-day wait again/);
+  assert.match(s.why!, /12 emails due Tuesday will not go out: the contact left the campaign/);
+  // nothing sent at all: Waiting too, not "Due today"
+  assert.equal(statusFor(S(tue.id, { "2026-12-08": c(0, { logOnTime: 0, moved: mv }) }), tue, "2026-12-08", now).k, "pending");
+  // a normal Tuesday with its own emails still going out stays "Due today"
+  assert.equal(statusFor(S(tue.id, { "2026-12-08": c(0, { pending: 900 }) }), tue, "2026-12-08", now).k, "due");
 });
